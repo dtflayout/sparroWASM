@@ -1,8 +1,9 @@
-# .cargo/config.toml
+# DTF Layout fork: single-threaded build.
+# Upstream had +atomics,+bulk-memory,+mutable-globals and [unstable] build-std,
+# which force nightly, SharedArrayBuffer memory, and therefore COOP/COEP on the
+# serving page. All removed (brief §4.10: threading is worth 0.9").
+# simd128 kept: stable, universally supported, and sparrow's `simd` feature uses it.
 [target.wasm32-unknown-unknown]
 rustflags = [
-    "--cfg", "getrandom_backend=\"wasm_js\"", 
-    "-C", "target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128"]
-
-[unstable]
-build-std = ["panic_abort", "std"]
+    "--cfg", "getrandom_backend=\"wasm_js\"",
+    "-C", "target-feature=+simd128"]

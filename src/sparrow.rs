@@ -1,21 +1,33 @@
+// DTF Layout fork — brief §6 task 2.4.
+//
+// Diverges from upstream sparroWASM in exactly three ways:
+//
+//  1. TIME: takes `explore_secs` and gives exploration 100% of it; compression
+//     is Duration::ZERO. Upstream's single `time_limit` was split 80/20
+//     (DEFAULT_EXPLORE_TIME_RATIO), which is the `-t` trap the brief's §11
+//     warns about. Config decided in §6: `-e 15 -c 0` — compression bought
+//     +0.073% / +0.000% in three measurements (§4.3).
+//  2. THREADS: none. Built without `+atomics`, without wasm-bindgen-rayon,
+//     against the dtflayout/sparrow fork whose separator iterates workers
+//     sequentially. n_workers=1 is passed to the config for honesty, but the
+//     sequential loop is what makes it true. Cost measured at 0.9" (§4.10).
+//  3. OUTPUT: posts the solution as jagua-rs's ExtSPSolution JSON
+//     (strip_width + per-item transformations), not an SVG. `strip_width`
+//     IS the film length — the number task 2.5 verifies against 98.54".
+//
+// Everything else (logger, terminator timeout, panic hook) is upstream's.
+
 use crate::status::Status;
 
 use crate::logger;
-use crate::svg_exporter::WasmSvgExporter;
-use crate::terminator::WasmTerminator;
-use anyhow::{Context, Result};
+use anyhow::Context;
 use jagua_rs::io::import::Importer;
-use jagua_rs::io::svg::s_layout_to_svg;
 use jagua_rs::probs::spp::io::ext_repr::ExtSPInstance;
-use log::{Level, info, log, warn};
+use log::{Level, info, log};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_wasm_bindgen::from_value;
 use sparrow::config::*;
-use sparrow::consts::{
-    DEFAULT_COMPRESS_TIME_RATIO, DEFAULT_EXPLORE_TIME_RATIO, DEFAULT_FAIL_DECAY_RATIO_CMPR,
-    DEFAULT_MAX_CONSEQ_FAILS_EXPL, DRAW_OPTIONS,
-};
 use sparrow::optimizer::optimize;
 use sparrow::util::listener::DummySolListener;
 use std::time::Duration;
@@ -27,16 +39,21 @@ extern "C" {
     fn post_message_object_to_js(val: &JsValue);
 }
 
+/// Run sparrow strip packing, single-threaded, exploration only.
+///
+/// * `json_input`   – ExtSPInstance JSON string (same schema as the corpus files)
+/// * `explore_secs` – full time budget, all of it exploration (`-e N -c 0`)
+/// * `seed`         – RNG seed. Pass a fixed value: Quick Store stores final
+///                    positions and never re-runs the nester at print time.
+///
+/// Posts `{ type: "finished", solution: <ExtSPSolution JSON>, strip_width: f32 }`.
 #[wasm_bindgen]
-pub fn run_sparrow(
+pub fn run_sparrow_strip(
     json_input: JsValue,
-    show_preview_svg: bool,
-    time_limit: Option<u64>,
-    seed: Option<u64>,
-    use_early_termination: bool,
-    n_workers: usize,
+    explore_secs: u64,
+    seed: u64,
 ) -> Result<(), JsValue> {
-    log!(Level::Info, "Started LBF optimization");
+    log!(Level::Info, "[DTF] sparrow strip run: {}s explore, 0s compress, seed {}", explore_secs, seed);
 
     let mut config = DEFAULT_SPARROW_CONFIG;
 
@@ -44,60 +61,19 @@ pub fn run_sparrow(
         Ok(val) => val,
         Err(e) => {
             log!(Level::Error, "Error deserializing JSON input: {}", e);
-
             return Ok(());
         }
     };
 
-    let (explore_dur, compress_dur) = match time_limit {
-        Some(time_limit) => (
-            Duration::from_secs(time_limit).mul_f32(DEFAULT_EXPLORE_TIME_RATIO),
-            Duration::from_secs(time_limit).mul_f32(DEFAULT_COMPRESS_TIME_RATIO),
-        ),
-        None => {
-            warn!("[MAIN] no time limit specified");
-            (
-                Duration::from_secs(600).mul_f32(DEFAULT_EXPLORE_TIME_RATIO),
-                Duration::from_secs(600).mul_f32(DEFAULT_COMPRESS_TIME_RATIO),
-            )
-        }
-    };
+    // -e N -c 0. NEVER the 80/20 split (brief §11).
+    config.expl_cfg.time_limit = Duration::from_secs(explore_secs);
+    config.cmpr_cfg.time_limit = Duration::ZERO;
 
-    info!(
-        "[MAIN] Configured to explore for {}s and compress for {}s",
-        explore_dur.as_secs(),
-        compress_dur.as_secs()
-    );
+    // Sequential in the sparrow fork regardless; keep the config honest.
+    config.expl_cfg.separator_config.n_workers = 1;
+    config.cmpr_cfg.separator_config.n_workers = 1;
 
-    config.expl_cfg.time_limit = explore_dur;
-    config.cmpr_cfg.time_limit = compress_dur;
-
-    config.expl_cfg.separator_config.n_workers = n_workers;
-    config.cmpr_cfg.separator_config.n_workers = n_workers;
-
-    // config.expl_cfg.separator_config.iter_no_imprv_limit = 100;
-    // config.expl_cfg.separator_config.strike_limit = 2;
-    // config.cmpr_cfg.separator_config.iter_no_imprv_limit = 100;
-    // config.cmpr_cfg.separator_config.strike_limit = 2;
-
-    if use_early_termination {
-        config.expl_cfg.max_conseq_failed_attempts = Some(DEFAULT_MAX_CONSEQ_FAILS_EXPL);
-        config.cmpr_cfg.shrink_decay =
-            ShrinkDecayStrategy::FailureBased(DEFAULT_FAIL_DECAY_RATIO_CMPR);
-        warn!("[MAIN] early termination enabled!");
-    }
-
-    let rng = match seed {
-        Some(seed) => {
-            info!("[MAIN] using seed: {}", seed);
-            Xoshiro256PlusPlus::seed_from_u64(seed as u64)
-        }
-        None => {
-            let seed = rand::random();
-            warn!("[MAIN] no seed provided, using: {}", seed);
-            Xoshiro256PlusPlus::seed_from_u64(seed)
-        }
-    };
+    let rng = Xoshiro256PlusPlus::seed_from_u64(seed);
 
     let ext_sp_instance: ExtSPInstance = serde_json::from_str(&json_str)
         .context("not a valid strip packing instance (ExtSPInstance)")
@@ -106,44 +82,33 @@ pub fn run_sparrow(
     let importer = Importer::new(
         config.cde_config,
         config.poly_simpl_tolerance,
-        config.min_item_separation,
-        config.narrow_concavity_cutoff_ratio
+        config.min_item_separation, // stays None — separation lives in the tracer (§4.15)
+        config.narrow_concavity_cutoff_ratio,
     );
     let instance = jagua_rs::probs::spp::io::import(&importer, &ext_sp_instance).unwrap();
 
     info!(
-        "[MAIN] loaded instance {} with #{} items",
+        "[DTF] loaded instance {} with #{} items",
         ext_sp_instance.name,
         instance.total_item_qty()
     );
 
-    let mut wasm_terminator = WasmTerminator::new();
+    let epoch = jagua_rs::Instant::now();
+    let mut wasm_terminator = crate::terminator::WasmTerminator::new();
 
-    let sol;
-    if show_preview_svg {
-        sol = optimize(
-            instance.clone(),
-            rng,
-            &mut WasmSvgExporter::new(),
-            &mut wasm_terminator,
-            &config.expl_cfg,
-            &config.cmpr_cfg,
-        );
-    } else {
-        sol = optimize(
-            instance.clone(),
-            rng,
-            &mut DummySolListener,
-            &mut wasm_terminator,
-            &config.expl_cfg,
-            &config.cmpr_cfg,
-        );
-    }
+    let sol = optimize(
+        instance.clone(),
+        rng,
+        &mut DummySolListener,
+        &mut wasm_terminator,
+        &config.expl_cfg,
+        &config.cmpr_cfg,
+    );
 
     logger::flush_logs();
 
-    let svg_result =
-        s_layout_to_svg(&sol.layout_snapshot, &instance, DRAW_OPTIONS, "SPARROW").to_string();
+    let ext_sol = jagua_rs::probs::spp::io::export(&instance, &sol, epoch);
+    let sol_json = serde_json::to_string(&ext_sol).unwrap();
 
     let final_obj = js_sys::Object::new();
     js_sys::Reflect::set(
@@ -154,8 +119,14 @@ pub fn run_sparrow(
     .unwrap();
     js_sys::Reflect::set(
         &final_obj,
-        &JsValue::from_str("result"),
-        &JsValue::from_str(&svg_result),
+        &JsValue::from_str("solution"),
+        &JsValue::from_str(&sol_json),
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        &final_obj,
+        &JsValue::from_str("strip_width"),
+        &JsValue::from_f64(ext_sol.strip_width as f64),
     )
     .unwrap();
     post_message_object_to_js(&final_obj);

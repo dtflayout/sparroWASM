@@ -1,0 +1,47 @@
+<!doctype html>
+<!-- Task 2.5 verification harness (brief section 6).
+     Serve from the fork root AFTER `wasm-pack build --target web --release`,
+     with corpus22_sep025.json copied next to this file:
+         python -m http.server 8000
+     then open http://localhost:8000/nest_verify.html
+     No COOP/COEP headers anywhere -- that absence IS part of the test. -->
+<meta charset="utf-8"><title>sparrow strip - 2.5 gate</title>
+<body style="font-family:monospace;padding:2rem;background:#111;color:#eee">
+<h3>sparrow WASM &mdash; task 2.5 gate</h3>
+<div>corpus: corpus22_sep025.json &middot; 15s explore, 0s compress &middot; seed 1 &middot; single-threaded</div>
+<div>maxrects baseline: 111.540&quot; (measured on the committed corpus) &middot; expected ~99&ndash;101&quot; at ~30% capture</div>
+<pre id="log">loading...</pre>
+<script type="module">
+const log = (m) => { document.getElementById('log').textContent += "\n" + m; };
+document.getElementById('log').textContent = "";
+
+if (typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated)
+  log("WARNING: page is cross-origin isolated - should NOT be needed");
+else
+  log("no cross-origin isolation - as designed (section 4.10)");
+
+// run_sparrow_strip posts its result via global postMessage -> window 'message'
+window.addEventListener('message', (e) => {
+  const d = e.data;
+  if (!d || d.type !== 'finished') return;
+  const w = d.strip_width;
+  const saved = 100 * (111.540 - w) / 111.540;
+  log(`\nfinished: strip_width = ${w.toFixed(3)}"  (${saved.toFixed(2)}% vs maxrects 111.540")`);
+  if (w <= 101.0)     log("PASS - this run SETS the reference for the committed corpus; record the exact number for brief rev 7");
+  else if (w <= 102.5) log("MARGINAL - slower than expected; check simd128 made it into the build, and close other tabs");
+  else                log("FAIL - capture far below expectation; investigate before 3.4");
+});
+
+const init = (await import('./pkg/sparroWASM.js'));
+await init.default();
+try { await init.init_logger(3, false); } catch (e) { log("logger: " + e); }
+
+const inst = await (await fetch('./corpus22_sep025.json')).text();
+log("instance loaded (" + inst.length + " bytes)");
+log("running 15s on the main thread - tab will freeze, that is expected here...");
+await new Promise(r => setTimeout(r, 50));   // let the log paint
+
+const t0 = performance.now();
+init.run_sparrow_strip(inst, 15n, 1n);
+log(`wall time: ${((performance.now() - t0) / 1000).toFixed(1)}s`);
+</script>
